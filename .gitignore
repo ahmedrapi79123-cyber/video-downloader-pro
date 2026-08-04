@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+.venv/
+venv/
+
+# Build/package artifacts
+*.deb
+*.rpm
+*.AppImage
+build/
+dist/
+*.egg-info/
+
+# Backup
+backup_v0.4/
+
+# Generated package directory
+video-downloader-pro_1.0_amd64/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
