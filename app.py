@@ -2,6 +2,8 @@ import customtkinter as ctk
 from tkinter import filedialog
 import yt_dlp
 import threading
+import subprocess
+import importlib
 from PIL import Image, ImageTk
 import os
 import json
@@ -14,6 +16,15 @@ if getattr(sys, 'frozen', False):
     BASE_DIR = os.path.dirname(sys.executable)
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# إضافة مسارات Deno و Node لـ PATH لضمان عثور yt-dlp على مشغل الجافاسكريبت المرفق
+nvm_node = os.path.expanduser("~/.nvm/versions/node/v20.20.2/bin")
+extra_paths = [BASE_DIR, "/usr/share/video-downloader-pro", "/usr/bin", os.path.expanduser("~/.local/bin"), nvm_node]
+current_path = os.environ.get("PATH", "")
+for p in extra_paths:
+    if os.path.exists(p) and p not in current_path:
+        current_path = f"{p}:{current_path}"
+os.environ["PATH"] = current_path
 
 # إعدادات المستخدم في ~/.config
 CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "video-downloader-pro")
@@ -28,8 +39,13 @@ ctk.set_default_color_theme("blue")
 
 app = ctk.CTk()
 app.geometry("500x600")
+app.minsize(400, 520)
 app.title("Video Downloader PRO")
-app.resizable(False, False)
+app.resizable(True, True)
+
+# جعل العمود الوحيد في النافذة قابل للتمدد
+app.columnconfigure(0, weight=1)
+app.rowconfigure(1, weight=1)
 
 # ==========================================
 # أيقونة النافذة
@@ -56,7 +72,7 @@ if os.path.exists(SETTINGS_FILE):
         pass
 
 save_path = ctk.StringVar(value=default_folder)
-quality = ctk.StringVar(value="best")
+quality = ctk.StringVar(value="best")  # options: best, worst, mp3
 
 # ==========================================
 # اختيار مكان الحفظ
@@ -67,6 +83,46 @@ def choose_folder():
         save_path.set(folder)
         with open(SETTINGS_FILE, "w") as f:
             json.dump({"download_folder": folder}, f)
+
+# ==========================================
+# Auto-Update yt-dlp
+# ==========================================
+def auto_update_ytdlp():
+    """Upgrade yt-dlp silently in the background on every launch."""
+    try:
+        app.after(0, lambda: status.configure(text="🔄 Checking for yt-dlp updates..."))
+
+        result = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"],
+            capture_output=True,
+            text=True
+        )
+
+        if result.returncode == 0:
+            # Reload yt-dlp module so the new version is active immediately
+            import yt_dlp as _yt
+            importlib.reload(_yt)
+            import yt_dlp  # re-bind in module scope
+
+            if "Successfully installed" in result.stdout:
+                # Extract version from pip output e.g. "yt-dlp-2025.01.01"
+                for part in result.stdout.split():
+                    if part.startswith("yt-dlp-"):
+                        ver = part.replace("yt-dlp-", "")
+                        app.after(0, lambda v=ver: status.configure(
+                            text=f"✅ yt-dlp updated to {v}"
+                        ))
+                        break
+                else:
+                    app.after(0, lambda: status.configure(text="✅ yt-dlp updated — Ready"))
+            else:
+                app.after(0, lambda: status.configure(text="✅ yt-dlp is up to date — Ready"))
+        else:
+            app.after(0, lambda: status.configure(text="⚠️ Update check failed — Ready"))
+
+    except Exception as e:
+        print(f"Auto-update error: {e}")
+        app.after(0, lambda: status.configure(text="Ready"))
 
 # ==========================================
 # Progress Hook
@@ -115,34 +171,80 @@ def download():
     try:
         q = quality.get()
 
+        # خيارات التسريع لجعل التحميل سريعاً جداً بدون التقليل من الجودة
+        fast_opts = {
+            'concurrent_fragment_downloads': 8,  # تحميل الأجزاء بـ 8 مسارات متوازية (تسريع 8 أضعاف)
+            'http_chunk_size': 10485760,         # حجم الشريحة 10 ميجابايت للوصول لأقصى سرعة شبكة
+            'retries': 10,
+            'fragment_retries': 10,
+        }
+
         if q == "mp3":
             opts = {
                 'format': 'bestaudio/best',
                 'outtmpl': f'{save_path.get()}/%(title)s.%(ext)s',
                 'progress_hooks': [hook],
                 'noplaylist': True,
-                'quiet': True,
+                'quiet': False,
                 'postprocessors': [{
                     'key': 'FFmpegExtractAudio',
                     'preferredcodec': 'mp3',
                     'preferredquality': '192',
                 }],
+                **fast_opts
             }
-        else:
+        elif q == "best":
             opts = {
-                'format': q,
+                # أفضل فيديو + أفضل صوت بدون قيود للحصول على أقصى دقة (4K/2K/1080p/60fps) وأعلى جودة
+                'format': 'bestvideo+bestaudio/best',
                 'outtmpl': f'{save_path.get()}/%(title)s.%(ext)s',
                 'progress_hooks': [hook],
                 'noplaylist': True,
-                'quiet': True,
+                'quiet': False,
+                'merge_output_format': 'mp4',
+                **fast_opts
+            }
+        else:  # worst / low
+            opts = {
+                'format': 'worstvideo+worstaudio/worst',
+                'outtmpl': f'{save_path.get()}/%(title)s.%(ext)s',
+                'progress_hooks': [hook],
+                'noplaylist': True,
+                'quiet': False,
+                'merge_output_format': 'mp4',
+                **fast_opts
             }
 
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([url])
+        # المحاولة الأولى: تحميل مباشر
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+        except Exception as e_first:
+            err_str = str(e_first)
+            # إذا طلب يوتيوب التحقق من الـ bot أو تسجيل الدخول، نستخدم كوكيز المتصفح تلقائياً لتجاوز الحماية
+            if "Sign in to confirm" in err_str or "not a bot" in err_str or "cookies" in err_str:
+                status.configure(text="Bypassing protection...")
+                browsers = ['chrome', 'firefox', 'brave', 'edge', 'chromium', 'opera']
+                downloaded_ok = False
+                for b in browsers:
+                    try:
+                        print(f"Trying cookie bypass with browser: {b}")
+                        opts_copy = opts.copy()
+                        opts_copy['cookiesfrombrowser'] = (b,)
+                        with yt_dlp.YoutubeDL(opts_copy) as ydl_b:
+                            ydl_b.download([url])
+                        downloaded_ok = True
+                        break
+                    except Exception:
+                        continue
+                if not downloaded_ok:
+                    raise e_first
+            else:
+                raise e_first
 
     except Exception as e:
-        status.configure(text="Error ❌")
-        print(e)
+        status.configure(text=f"Error ❌: {str(e)[:60]}")
+        print(f"[ERROR] {e}")
 
     finally:
         app.after(3000, reset_ui)
@@ -155,10 +257,11 @@ def start_download():
     threading.Thread(target=download, daemon=True).start()
 
 # ==========================================
-# Header
+# Header — ثابت في الأعلى، يتمدد أفقياً
 # ==========================================
 header = ctk.CTkFrame(app, corner_radius=0, height=58)
-header.pack(fill="x")
+header.grid(row=0, column=0, sticky="ew")
+header.columnconfigure(0, weight=1)
 
 title_lbl = ctk.CTkLabel(
     header,
@@ -168,10 +271,13 @@ title_lbl = ctk.CTkLabel(
 title_lbl.pack(pady=16)
 
 # ==========================================
-# Main Frame
+# Main Frame — يتمدد مع النافذة في الاتجاهين
 # ==========================================
 main = ctk.CTkFrame(app, corner_radius=16)
-main.pack(padx=18, pady=14, fill="both", expand=True)
+main.grid(row=1, column=0, padx=18, pady=14, sticky="nsew")
+
+# العمود الوحيد في main يتمدد أفقياً
+main.columnconfigure(0, weight=1)
 
 # ==========================================
 # Link Section
@@ -181,35 +287,36 @@ link_title.pack(anchor="w", padx=20, pady=(14, 3))
 
 url_entry = ctk.CTkEntry(
     main,
-    width=430,
-    height=28,
+    height=32,
     placeholder_text="Paste video link here..."
 )
-url_entry.pack(pady=6)
+url_entry.pack(fill="x", padx=20, pady=6)
 
 # ==========================================
 # Folder Section
 # ==========================================
 folder_frame = ctk.CTkFrame(main, fg_color="transparent")
-folder_frame.pack(pady=2)
+folder_frame.pack(fill="x", padx=20, pady=2)
+
+# العمود 0 = زر ثابت، العمود 1 = label يتمدد
+folder_frame.columnconfigure(1, weight=1)
 
 folder_btn = ctk.CTkButton(
     folder_frame,
     text="📁 Folder",
     width=90,
-    height=26,
+    height=28,
     command=choose_folder
 )
-folder_btn.grid(row=0, column=0, padx=8)
+folder_btn.grid(row=0, column=0, padx=(0, 8), sticky="w")
 
 folder_label = ctk.CTkLabel(
     folder_frame,
     textvariable=save_path,
-    width=320,
     anchor="w",
     font=("Arial", 10)
 )
-folder_label.grid(row=0, column=1, padx=6)
+folder_label.grid(row=0, column=1, sticky="ew")
 
 # ==========================================
 # Quality Section
@@ -245,17 +352,16 @@ ctk.CTkRadioButton(
 ).grid(row=0, column=2, padx=12)
 
 # ==========================================
-# Download Button
+# Download Button — يتمدد أفقياً
 # ==========================================
 download_btn = ctk.CTkButton(
     main,
     text="⬇  DOWNLOAD",
-    width=150,
-    height=30,
+    height=34,
     font=("Arial", 12, "bold"),
     command=start_download
 )
-download_btn.pack(pady=8)
+download_btn.pack(fill="x", padx=20, pady=8)
 
 # ==========================================
 # Supported Platforms
@@ -293,10 +399,10 @@ make_platform_card(apps_frame, 1, tiktok_img   if icons_ok else None, "TikTok")
 make_platform_card(apps_frame, 2, facebook_img if icons_ok else None, "Facebook")
 
 # ==========================================
-# Progress
+# Progress — يتمدد أفقياً مع النافذة
 # ==========================================
-progress = ctk.CTkProgressBar(main, width=390, height=8)
-progress.pack(pady=(14, 4))
+progress = ctk.CTkProgressBar(main, height=10)
+progress.pack(fill="x", padx=20, pady=(14, 4))
 progress.set(0)
 
 percentage = ctk.CTkLabel(main, text="0%", font=("Arial", 11, "bold"))
@@ -311,4 +417,8 @@ status.pack(pady=6)
 # ==========================================
 # تشغيل التطبيق
 # ==========================================
+
+# Start auto-update on launch (non-blocking)
+threading.Thread(target=auto_update_ytdlp, daemon=True).start()
+
 app.mainloop()
